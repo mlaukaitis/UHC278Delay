@@ -1,0 +1,163 @@
+# -------------------------------------------------------------------------
+# Cloverleaf TCL Skeleton: Delay outbound UHC NOA messages
+#   - Standard: hold until DELAY_HOURS post admit/bed timestamp
+#   - Weekend behavior: if message is processed on Sat/Sun, target release is
+#       next Monday at 08:00 AM
+#     BUT we cap the hold to not exceed the payer 24-hour rule by releasing at
+#       the earlier of:
+#         (admit + DELAY_HOURS)  vs (next Monday 08:00)
+# -------------------------------------------------------------------------
+
+# -----------------------
+# CONFIG (EDIT THESE)
+# -----------------------
+set DELAY_HOURS 24
+
+# Weekend release target (local server time)
+set WEEKEND_RELEASE_HOUR 8
+set WEEKEND_RELEASE_MIN  0
+set WEEKEND_RELEASE_SEC  0
+
+# Identify the receiver / route target (EDIT)
+set TARGET_RECV_APP "UHC"
+
+# Identify “NOA messages” (EDIT)
+set NOA_MSG_TYPES [list "ADT^A01" "ADT^A04" "ADT^A08"]
+
+# Optional: require a Z-flag indicating NOA
+set USE_Z_FLAG 0
+set Z_FLAG_FIELD "ZNO:1"   ;# EDIT if used
+set Z_FLAG_VALUE "Y"
+
+# Timestamp source (EDIT)
+set TS_FIELD_PRIMARY  "PV1:44"
+set TS_FIELD_FALLBACK "EVN:2"
+set TS_FORMAT "%Y%m%d%H%M%S"
+
+# -----------------------
+# HELPERS
+# -----------------------
+proc _safe_msgget {segPath} {
+    set v ""
+    catch { set v [msgget 0 $segPath] }
+    return $v
+}
+
+proc _to_epoch {dt fmt} {
+    if {$dt eq ""} { return "" }
+    set epoch ""
+    catch { set epoch [clock scan $dt -format $fmt] }
+    return $epoch
+}
+
+proc _cl_log {s} {
+    catch { log $s }
+}
+
+proc _next_monday_0800_epoch {nowEpoch hour min sec} {
+    # Tcl: %u -> 1=Mon .. 7=Sun
+    set dow [clock format $nowEpoch -format "%u"]
+    if {$dow ne "6" && $dow ne "7"} {
+        return ""
+    }
+
+    # Start of today (local time)
+    set todayStr [clock format $nowEpoch -format "%Y-%m-%d"]
+    set startOfToday [clock scan "$todayStr 00:00:00" -format "%Y-%m-%d %H:%M:%S"]
+
+    # Days to add: Sat->+2, Sun->+1
+    if {$dow eq "6"} {
+        set addDays 2
+    } else {
+        set addDays 1
+    }
+
+    set target [expr {$startOfToday + ($addDays * 86400) + ($hour * 3600) + ($min * 60) + $sec}]
+    return $target
+}
+
+# -----------------------
+# MAIN LOGIC
+# -----------------------
+set msgType [_safe_msgget "MSH:9"]
+set recvApp [_safe_msgget "MSH:5"]
+set ctrlId  [_safe_msgget "MSH:10"]
+
+# 1) Not to UHC? bypass
+if {$recvApp ne $TARGET_RECV_APP} { return }
+
+# 2) Cancels pass through immediately
+if {$msgType eq "ADT^A11"} {
+    _cl_log "UHC NOA delay bypass (cancel): ctrlId=$ctrlId msgType=$msgType"
+    return
+}
+
+# 3) Optional NOA Z-flag
+if {$USE_Z_FLAG} {
+    set zFlag [_safe_msgget $Z_FLAG_FIELD]
+    if {$zFlag ne $Z_FLAG_VALUE} { return }
+}
+
+# 4) Only NOA message types
+if {[lsearch -exact $NOA_MSG_TYPES $msgType] < 0} { return }
+
+# 5) Determine reference timestamp (admit/bed)
+set ts [_safe_msgget $TS_FIELD_PRIMARY]
+if {$ts eq ""} { set ts [_safe_msgget $TS_FIELD_FALLBACK] }
+
+if {$ts eq ""} {
+    _cl_log "UHC NOA delay: NO timestamp found; bypassing delay. ctrlId=$ctrlId msgType=$msgType"
+    return
+}
+
+set admitEpoch [_to_epoch $ts $TS_FORMAT]
+if {$admitEpoch eq ""} {
+    _cl_log "UHC NOA delay: timestamp parse failed (ts=$ts); bypassing delay. ctrlId=$ctrlId"
+    return
+}
+
+set nowEpoch [clock seconds]
+set elapsedSecs [expr {$nowEpoch - $admitEpoch}]
+if {$elapsedSecs < 0} {
+    _cl_log "UHC NOA delay: negative elapsed (ts=$ts). Bypassing delay. ctrlId=$ctrlId"
+    return
+}
+
+set delaySecs [expr {$DELAY_HOURS * 3600}]
+set target24Epoch [expr {$admitEpoch + $delaySecs}]
+
+# 6) Weekend targeting (Sat/Sun): next Monday 08:00
+set monday0800Epoch [_next_monday_0800_epoch $nowEpoch $WEEKEND_RELEASE_HOUR $WEEKEND_RELEASE_MIN $WEEKEND_RELEASE_SEC]
+
+# If weekend, choose the earlier of (admit+24h) vs (Mon 8am)
+# This keeps you compliant with the 24-hour requirement while still batching to Monday when possible.
+if {$monday0800Epoch ne ""} {
+    if {$monday0800Epoch < $target24Epoch} {
+        set targetEpoch $monday0800Epoch
+        set targetLabel "Mon 08:00"
+    } else {
+        set targetEpoch $target24Epoch
+        set targetLabel "${DELAY_HOURS}h post-admit"
+    }
+} else {
+    set targetEpoch $target24Epoch
+    set targetLabel "${DELAY_HOURS}h post-admit"
+}
+
+# 7) If target already passed, send now
+set remainingSecs [expr {$targetEpoch - $nowEpoch}]
+if {$remainingSecs <= 0} {
+    _cl_log "UHC NOA delay: target already passed ($targetLabel). Sending now. ctrlId=$ctrlId"
+    return
+}
+
+# Optional safety clamp: never hold more than DELAY_HOURS from now
+if {$remainingSecs > $delaySecs} {
+    set remainingSecs $delaySecs
+}
+
+set reason "UHC NOA delay: hold until $targetLabel (ts=$ts remaining=${remainingSecs}s) ctrlId=$ctrlId"
+_cl_log $reason
+
+tpsuspend $remainingSecs $reason
+return
